@@ -1,4 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
+import type { Writable } from 'node:stream';
 
 /**
  * Splits a byte stream into newline-delimited lines (the MCP stdio framing).
@@ -43,4 +44,26 @@ export function tryParse(line: string): { ok: true; value: unknown } | { ok: fal
 /** Drop a leading UTF-8 byte order mark, which JSON.parse rejects. */
 export function stripBom(line: string): string {
   return line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
+}
+
+/** Flush buffered writes on a Writable stream without crashing if the peer closed the pipe (EPIPE). */
+export function flushStream(s: Writable): Promise<void> {
+  if (s.destroyed || !s.writable) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    // Keep the error listener across the write callback tick because Node emits 'error' (e.g. EPIPE)
+    // in nextTick after invoking the write(cb) callback.
+    s.on('error', settle);
+    s.write('', () => {
+      setImmediate(() => {
+        s.removeListener('error', settle);
+        settle();
+      });
+    });
+  });
 }

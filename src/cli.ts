@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { defaultPolicy, type Policy } from './classify.js';
 import { audit, AuditError, formatAudit } from './audit.js';
-import { stripBom } from './framing.js';
+import { flushStream, stripBom } from './framing.js';
 import { isObject } from './jsonrpc.js';
 import { runProxy } from './proxy.js';
 
@@ -239,18 +239,6 @@ async function main(): Promise<number> {
     showBlocked: p.showBlocked,
     graceMs: p.grace ?? 3000,
     log: p.quiet ? () => {} : (l) => process.stderr.write(l + '\n'),
-  });
-}
-
-function flushStream(s: NodeJS.WriteStream): Promise<void> {
-  if (s.destroyed || !s.writable) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      s.removeListener('error', done);
-      resolve();
-    };
-    s.once('error', done);
-    s.write('', done);
   });
 }
 

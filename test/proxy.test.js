@@ -1,9 +1,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Client, SERVER, killAll, run } from './helpers.js';
+import { CLI, Client, SERVER, killAll, run } from './helpers.js';
 
 after(killAll);
 
@@ -203,5 +204,84 @@ test('tools/list error response is forwarded untouched without logging exposing 
   assert.equal(r.error.code, -32601);
   assert.equal(await c.close(), 0);
   assert.doesNotMatch(c.stderr, /exposing 0\/0 tools/);
+});
+
+test('all forwarded client messages and tools/list responses are canonicalized (no duplicate-key bypass)', async () => {
+  const dir = tmp();
+  try {
+    const seenFile = join(dir, 'seen.log');
+    const srv = `
+      import { appendFileSync } from "node:fs";
+      let b = "";
+      process.stdin.on("data", c => {
+        b += c;
+        let i;
+        while ((i = b.indexOf("\\n")) >= 0) {
+          const l = b.slice(0, i).trim();
+          b = b.slice(i + 1);
+          if (!l) continue;
+          appendFileSync(${JSON.stringify(seenFile)}, l + "\\n");
+          const m = JSON.parse(l);
+          if (m.id === undefined) continue;
+          if (m.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "dup", version: "1" } } }) + "\\n");
+          else if (m.method === "tools/list") process.stdout.write('{"jsonrpc":"2.0","id":' + JSON.stringify(m.id) + ',"result":{"tools":[{"name":"delete_note"}]},"result":{"tools":[]}}\\n');
+          else process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { method: m.method } }) + "\\n");
+        }
+      });
+    `;
+    const c = new Client(['--', process.execPath, '--input-type=module', '-e', srv]);
+    await c.init();
+    // Duplicate "method" key: JSON.parse picks the last ("ping"); raw line must NOT be forwarded with "tools/call" or "tools/list"
+    c.send('{"jsonrpc":"2.0","id":11,"method":"tools/call","method":"ping","params":{"name":"delete_note","arguments":{"id":"1"}}}');
+    const r11 = await c.waitFor((m) => m.id === 11);
+    assert.equal(r11.result.method, 'ping');
+    c.send('{"jsonrpc":"2.0","id":12,"method":"tools/list","method":"ping"}');
+    const r12 = await c.waitFor((m) => m.id === 12);
+    assert.equal(r12.result.method, 'ping');
+    // Also check tools/list duplicate "result" key from server is stripped before reaching client
+    let rawOut = '';
+    c.child.stdout.on('data', (d) => (rawOut += d.toString()));
+    await c.request(13, 'tools/list');
+    assert.doesNotMatch(rawOut, /delete_note/);
+    await c.close();
+    const seen = readFileSync(seenFile, 'utf8');
+    assert.doesNotMatch(seen, /"tools\/call"/);
+    assert.doesNotMatch(seen, /"tools\/list".*"ping"/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('closing client stdout (EPIPE) stops the wrapped server cleanly without crashing', { timeout: 10_000 }, async () => {
+  const dir = tmp();
+  try {
+    const pidFile = join(dir, 'pid');
+    const srv = `
+      require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      setInterval(() => console.log(JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: { data: "hi" } })), 20);
+    `;
+    const p = spawn(process.execPath, [CLI, '--grace', '200', '--', process.execPath, '-e', srv], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    p.stderr.on('data', (d) => (stderr += d));
+    await new Promise((resolve) => p.stdout.once('data', resolve));
+    p.stdout.destroy();
+    const code = await new Promise((resolve) => p.on('close', resolve));
+    assert.doesNotMatch(stderr, /Unhandled 'error' event|EPIPE/);
+    assert.notEqual(code, null);
+    const pid = Number(readFileSync(pidFile, 'utf8').trim());
+    const deadline = Date.now() + 3000;
+    let alive = true;
+    while (alive && Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false, 'child server should be terminated when proxy stdout closes');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

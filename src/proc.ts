@@ -187,7 +187,7 @@ export function planSpawn(command: string[], opts: PlatformOptions = {}): SpawnP
     );
   }
   const line = [escapeCmdCommand(path.win32.normalize(resolved)), ...args.map((a) => escapeCmdArgument(a, doubleEscaped))].join(' ');
-  const comspec = envGet(env, 'ComSpec') ?? path.win32.join(envGet(env, 'SystemRoot') ?? 'C:\\Windows', 'System32', 'cmd.exe');
+  const comspec = envGet(env, 'ComSpec') || path.win32.join(envGet(env, 'SystemRoot') || 'C:\\Windows', 'System32', 'cmd.exe');
   return { file: comspec, args: ['/d', '/s', '/v:off', '/c', `"${line}"`], windowsVerbatimArguments: true, viaCmd: true, doubleEscaped, detached: false };
 }
 
@@ -283,7 +283,7 @@ export function killProcessTree(
   const pid = child.pid;
   if (pid === undefined) return;
   if (platform === 'win32') {
-    const taskkill = path.win32.join(envGet(env, 'SystemRoot') ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    const taskkill = path.win32.join(envGet(env, 'SystemRoot') || 'C:\\Windows', 'System32', 'taskkill.exe');
     try {
       const k = spawnFn(taskkill, ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
       k.on('error', () => safeKill(child, signal));

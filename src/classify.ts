@@ -128,19 +128,30 @@ export function tokenize(name: string): string[] {
     .filter(Boolean);
 }
 
-/** Glob match on tool names: `*` any run, `?` one char; case-insensitive; full match. */
+/** Glob match on tool names: `*` any run, `?` one char; case-insensitive; full match. Linear/polynomial time (no ReDoS). */
 export function globMatch(pattern: string, name: string): boolean {
-  const re = new RegExp(
-    '^' +
-      pattern
-        .replace(/\*+/g, '*')
-        .split('')
-        .map((ch) => (ch === '*' ? '.*' : ch === '?' ? '.' : ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')))
-        .join('') +
-      '$',
-    'is',
-  );
-  return re.test(name);
+  const p = pattern.toLowerCase();
+  const s = name.toLowerCase();
+  let pi = 0;
+  let si = 0;
+  let star = -1;
+  let match = 0;
+  while (si < s.length) {
+    if (pi < p.length && (p[pi] === '?' || p[pi] === s[si])) {
+      pi++;
+      si++;
+    } else if (pi < p.length && p[pi] === '*') {
+      star = pi++;
+      match = si;
+    } else if (star !== -1) {
+      pi = star + 1;
+      si = ++match;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === '*') pi++;
+  return pi === p.length;
 }
 
 type Signal = { kind: 'write' | 'read' | 'opaque' | 'chained' | 'unknown'; word: string };

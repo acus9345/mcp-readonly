@@ -346,6 +346,18 @@ test('killProcessTree: taskkill /T /F on win32, process group on posix', () => {
   assert.equal(killed, 'SIGTERM');
 });
 
+test('win32: empty ComSpec and SystemRoot fall back to Windows defaults', () => {
+  const emptyEnv = { ...WIN_ENV, ComSpec: '', SystemRoot: '' };
+  const plan = planSpawn(['npx', 'x'], { ...win, env: emptyEnv });
+  assert.equal(plan.file, 'C:\\Windows\\System32\\cmd.exe');
+  const calls = [];
+  killProcessTree({ pid: 77, kill: () => true }, 'SIGKILL', 'win32', emptyEnv, (file, args) => {
+    calls.push([file, args]);
+    return new EventEmitter();
+  });
+  assert.deepEqual(calls, [['C:\\Windows\\System32\\taskkill.exe', ['/pid', '77', '/T', '/F']]]);
+});
+
 test('review: start errors never echo argument values (API keys), only the command name', () => {
   const secret = 'sk-SECRET-123';
   // Node's own messages can include argument values, e.g. ERR_INVALID_ARG_VALUE for a NUL byte

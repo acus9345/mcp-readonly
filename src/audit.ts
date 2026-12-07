@@ -1,6 +1,6 @@
 import { classifyTool, defaultPolicy, type Policy, type ToolInfo, type Verdict } from './classify.js';
 import { LineSplitter, stripBom, tryParse } from './framing.js';
-import { isObject, isResponse, type RpcMessage } from './jsonrpc.js';
+import { isObject, isRequest, isResponse, type RpcMessage } from './jsonrpc.js';
 import { spawnServer, SpawnError, startErrorMessage, type ServerProcess } from './proc.js';
 
 export interface AuditEntry {
@@ -49,9 +49,14 @@ export async function audit(
     stderr = (stderr + c.toString()).slice(-4000);
   });
   child.stdin.on('error', () => {});
+  const toServer = (msg: unknown) => {
+    if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.write(JSON.stringify(msg) + '\n');
+  };
   const pending = new Map<number, (m: RpcMessage) => void>();
   let failed: ((e: Error) => void)[] = [];
+  let closedErr: Error | null = null;
   const fail = (e: Error) => {
+    if (!closedErr) closedErr = e;
     for (const f of failed) f(e);
     failed = [];
   };
@@ -67,26 +72,32 @@ export async function audit(
       if (isResponse(m) && typeof m.id === 'number') {
         pending.get(m.id)?.(m);
         pending.delete(m.id);
-      } else if (isObject(m) && typeof m.method === 'string' && 'id' in m) {
+      } else if (isRequest(m)) {
         // server→client request: answer ping; we declare no client capabilities, so anything else
         // (roots/list, sampling/createMessage, elicitation/create) is "method not found", not a fake success
         const reply =
           m.method === 'ping'
             ? { jsonrpc: '2.0', id: m.id, result: {} }
             : { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } };
-        child.stdin.write(JSON.stringify(reply) + '\n');
+        toServer(reply);
       }
     }
   });
   child.stdout.on('data', (c: Buffer) => splitter.push(c));
+  child.stdout.on('end', () => splitter.end());
 
   let nextId = 1;
-  const request = (method: string, params: unknown): Promise<RpcMessage> =>
-    new Promise((resolve, reject) => {
+  const request = (method: string, params: unknown): Promise<RpcMessage> => {
+    if (closedErr) return Promise.reject(closedErr);
+    return new Promise((resolve, reject) => {
       const id = nextId++;
-      const timer = setTimeout(() => reject(new AuditError(`timed out after ${timeoutMs} ms waiting for ${method}`)), timeoutMs);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new AuditError(`timed out after ${timeoutMs} ms waiting for ${method}`));
+      }, timeoutMs);
       failed.push((e) => {
         clearTimeout(timer);
+        pending.delete(id);
         reject(e);
       });
       pending.set(id, (m) => {
@@ -94,8 +105,9 @@ export async function audit(
         if (m.error) reject(new AuditError(`${method} failed: ${JSON.stringify(m.error)}`));
         else resolve(m);
       });
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      toServer({ jsonrpc: '2.0', id, method, params });
     });
+  };
 
   try {
     const init = await request('initialize', {
@@ -103,7 +115,7 @@ export async function audit(
       capabilities: {},
       clientInfo: { name: 'mcp-readonly-audit', version: '1' },
     });
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    toServer({ jsonrpc: '2.0', method: 'notifications/initialized' });
     const r = isObject(init.result) ? init.result : {};
     const out: AuditResult = { tools: [] };
     if (isObject(r.serverInfo)) out.server = r.serverInfo as AuditResult['server'] & object;

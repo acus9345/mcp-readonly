@@ -209,6 +209,9 @@ test('allow/deny globs: deny wins over allow, allow wins over annotations', () =
   assert.equal(globMatch('delete_*', 'DELETE_note'), true);
   assert.equal(globMatch('get_?', 'get_ab'), false);
   assert.equal(globMatch('****************************a', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbb'), false);
+  const t0 = Date.now();
+  assert.equal(globMatch('*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), false);
+  assert.ok(Date.now() - t0 < 1000, 'globMatch must not backtrack exponentially');
   assert.equal(v({ name: 'delete_note', annotations: { destructiveHint: true } }, p({ allow: ['delete_*'] })).allowed, true);
   assert.equal(v('get_note', p({ deny: ['get_*'] })).allowed, false);
   assert.equal(v('get_note', p({ deny: ['get_*'], allow: ['get_note'] })).source, 'deny');

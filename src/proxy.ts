@@ -1,6 +1,6 @@
 import type { Readable, Writable } from 'node:stream';
 import { classifyTool, defaultPolicy, type Policy, type ToolInfo, type Verdict } from './classify.js';
-import { LineSplitter, stripBom, tryParse } from './framing.js';
+import { flushStream, LineSplitter, stripBom, tryParse } from './framing.js';
 import { idKey, isNotification, isObject, isRequest, isResponse, type RpcMessage } from './jsonrpc.js';
 import { exitCodeFor, spawnServer, SpawnError, startErrorMessage, type ServerProcess } from './proc.js';
 
@@ -73,7 +73,6 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
   let lastSummary = '';
 
   const verdictFor = (name: string): Verdict => known.get(name) ?? classifyTool({ name }, policy);
-  const toClient = (line: string) => output.write(line + '\n');
 
   return new Promise((resolve) => {
     let server: ServerProcess;
@@ -90,8 +89,12 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     const toServer = (line: string) => {
       if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.write(line + '\n');
     };
+    let outputFailed = false;
+    const safeToClient = (line: string) => {
+      if (!outputFailed && !output.destroyed && !output.writableEnded) output.write(line + '\n');
+    };
 
-    type Decision = { kind: 'forward'; m: unknown; rewrite: boolean } | { kind: 'reply'; reply: unknown } | { kind: 'drop' };
+    type Decision = { kind: 'forward'; m: unknown } | { kind: 'reply'; reply: unknown } | { kind: 'drop' };
 
     const fromClient = (m: unknown): Decision => {
       // tools/call is only valid as a request; as a notification (no id) it gets no answer, so drop it
@@ -100,13 +103,12 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
         log(`${BLOCK_PREFIX}: dropped tools/call "${n}" sent as a notification (no id)`);
         return { kind: 'drop' };
       }
-      if (!isRequest(m)) return { kind: 'forward', m, rewrite: false };
+      if (!isRequest(m)) return { kind: 'forward', m };
       if (m.method === 'tools/list') listIds.add(idKey(m.id));
-      if (m.method !== 'tools/call') return { kind: 'forward', m, rewrite: false };
+      if (m.method !== 'tools/call') return { kind: 'forward', m };
       const name = isObject(m.params) && typeof m.params.name === 'string' ? m.params.name : '';
       const v = verdictFor(name);
-      // re-serialize allowed calls, so the server parses exactly what was checked (no duplicate-key tricks)
-      if (v.allowed) return { kind: 'forward', m, rewrite: true };
+      if (v.allowed) return { kind: 'forward', m };
       log(`${BLOCK_PREFIX}: refused tools/call "${name}" (${v.reason})`);
       return {
         kind: 'reply',
@@ -126,28 +128,24 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       if (!p.ok) {
         // never forward what we could not inspect
         log(`${BLOCK_PREFIX}: answered an unparseable client message with a parse error (not forwarded)`);
-        return toClient(PARSE_ERROR);
+        return safeToClient(PARSE_ERROR);
       }
+      // Always re-serialize parsed client messages so the server parses the exact object we inspected
+      // (defeats duplicate-key parser differentials on "method", "id", "params", etc.).
       if (Array.isArray(p.value)) {
         const forward: unknown[] = [];
-        let rewrite = false;
         for (const m of p.value) {
           const d = fromClient(m);
-          if (d.kind === 'forward') {
-            forward.push(d.m);
-            rewrite ||= d.rewrite;
-          } else {
-            rewrite = true;
-            if (d.kind === 'reply') toClient(JSON.stringify(d.reply));
-          }
+          if (d.kind === 'forward') forward.push(d.m);
+          else if (d.kind === 'reply') safeToClient(JSON.stringify(d.reply));
         }
-        if (p.value.length === 0 || (forward.length === p.value.length && !rewrite)) toServer(line);
+        if (p.value.length === 0) toServer('[]');
         else if (forward.length) toServer(JSON.stringify(forward));
         return;
       }
       const d = fromClient(p.value);
-      if (d.kind === 'forward') toServer(d.rewrite ? JSON.stringify(d.m) : line);
-      else if (d.kind === 'reply') toClient(JSON.stringify(d.reply));
+      if (d.kind === 'forward') toServer(JSON.stringify(d.m));
+      else if (d.kind === 'reply') safeToClient(JSON.stringify(d.reply));
     });
 
     const fromServer = (m: unknown): unknown => {
@@ -163,24 +161,32 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       if (summary !== lastSummary) log(summary);
       lastSummary = summary;
       for (const [n, v] of f.verdicts) for (const w of v.warnings) log(`${BLOCK_PREFIX}: warning: ${n}: ${w}`);
-      return f.changed ? { ...m, result: f.result } : m;
+      // Always return a new object so tools/list responses are re-serialized (strips any duplicate keys).
+      return { ...m, result: f.result };
     };
 
     const s2c = new LineSplitter((raw) => {
       const line = stripBom(raw);
       const p = tryParse(line);
-      if (!p.ok) return toClient(line);
+      if (!p.ok) return safeToClient(line);
       if (Array.isArray(p.value)) {
         const out = p.value.map(fromServer);
-        return toClient(out.every((x, i) => x === (p.value as unknown[])[i]) ? line : JSON.stringify(out));
+        return safeToClient(out.every((x, i) => x === (p.value as unknown[])[i]) ? line : JSON.stringify(out));
       }
       const r = fromServer(p.value);
-      toClient(r === p.value ? line : JSON.stringify(r));
+      safeToClient(r === p.value ? line : JSON.stringify(r));
     });
 
     const onData = (c: Buffer) => c2s.push(c);
+    let inputEnded = false;
     const onEnd = () => {
+      if (inputEnded) return;
+      inputEnded = true;
       c2s.end();
+      void server.stop(graceMs);
+    };
+    const onOutputError = () => {
+      outputFailed = true;
       void server.stop(graceMs);
     };
     // The server runs in its own process group (POSIX), so terminal signals must be forwarded to the group.
@@ -197,10 +203,12 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
       done = true;
       input.removeListener('data', onData);
       input.removeListener('end', onEnd);
+      input.removeListener('error', onEnd);
+      output.removeListener('error', onOutputError);
       process.removeListener('SIGINT', onInt);
       process.removeListener('SIGTERM', onTerm);
       if ('pause' in input) input.pause();
-      if (output === process.stdout) output.write('', () => resolve(code));
+      if (output === process.stdout && !outputFailed) void flushStream(output).then(() => resolve(code));
       else resolve(code);
     };
     child.on('error', (err) => {
@@ -212,6 +220,8 @@ export function runProxy(opts: ProxyOptions): Promise<number> {
     });
     input.on('data', onData);
     input.on('end', onEnd);
+    input.on('error', onEnd);
+    output.on('error', onOutputError);
     child.stdout.on('data', (c: Buffer) => s2c.push(c));
     child.stdout.on('end', () => s2c.end());
     process.once('SIGINT', onInt);

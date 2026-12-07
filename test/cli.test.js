@@ -102,3 +102,29 @@ test('audit fails cleanly on a server that dies or hangs', async () => {
   assert.match(hang.stderr, /timed out after 300 ms waiting for initialize/);
   assert.ok(Date.now() - t0 < 5000);
 });
+
+test('audit flushes a final JSON-RPC line without a trailing newline on stdout EOF', async () => {
+  const noNl = `
+    let b="";
+    process.stdin.on("data", c => {
+      b += c;
+      let i;
+      while ((i = b.indexOf("\\n")) >= 0) {
+        const l = b.slice(0, i).trim();
+        b = b.slice(i + 1);
+        if (!l) continue;
+        const m = JSON.parse(l);
+        if (m.method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "no-nl", version: "1" } } }) + "\\n");
+        } else if (m.method === "tools/list") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "get_x", annotations: { readOnlyHint: true } }] } }), () => process.exit(0));
+        }
+      }
+    });
+  `;
+  const r = await run(['audit', '--json', '--', process.execPath, '-e', noNl]);
+  assert.equal(r.code, 0, r.stderr);
+  const parsed = JSON.parse(r.stdout);
+  assert.equal(parsed.tools[0].name, 'get_x');
+  assert.equal(parsed.tools[0].allowed, true);
+});
